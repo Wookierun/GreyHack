@@ -1,0 +1,170 @@
+// GreyGuardian v0.3 - Security Butler with Adaptive Learning
+// Monitors /var/system.log for brute-force attempts, blocks IPs with iptables,
+// adapts threshold based on attack frequency, persists state locally
+// Created by Wookierun ( free to use, and change)
+
+include_lib("/lib/crypto.so")  // Required for file encryption/decryption
+
+print("GreyGuardian v0.3 started - Monitoring for attacks & learning...")
+
+// Configuration
+DATA_FILE   = "/root/guardian_state.enc"   // Encrypted persistent state file
+STATE_KEY   = "guardian42"                 // CHANGE THIS! Max 15 alphanumeric chars
+LOG_FILE    = "/var/system.log"            // GreyHack's standard system log
+
+crypto = include_lib("/lib/crypto.so")
+if crypto == null then exit("Error: /lib/crypto.so not found - install it first!")
+
+// Get local computer object (used for all file operations)
+local_computer = get_shell.host_computer
+if local_computer == null then exit("Error: Could not get local computer object")
+
+// State variables
+block_threshold = 5                        // Initial failed login threshold
+blocked_ips     = {}                       // map<ip:string → count:number>
+attack_history  = []                       // list<string> of unix timestamps
+
+// Helper function to safely read file content
+safe_read_file = function(path)
+    f = local_computer.File(path)
+    if f == null then return null end if
+    return f.get_content
+end function
+
+// Load previous state if it exists
+if local_computer.File(DATA_FILE) != null then
+    decrypt_result = crypto.decrypt(DATA_FILE, STATE_KEY)
+    
+    if typeof(decrypt_result) == "string" then
+        print("Decrypt failed: " + decrypt_result + " → starting with defaults")
+    else if decrypt_result == 1 then
+        // File is now decrypted → read plain content
+        content = safe_read_file(DATA_FILE)
+        
+        if content != null and content.len > 0 then
+            parts = content.split("|")
+            
+            // Part 0: threshold
+            if parts.len >= 1 then
+                block_threshold = parts[0].to_int
+                if block_threshold < 1 then block_threshold = 5 end if
+            end if
+            
+            // Part 1: blocked_ips (ip1:count|ip2:count)
+            if parts.len >= 2 and parts[1].len > 0 then
+                ip_pairs = parts[1].split("|")
+                for pair in ip_pairs
+                    kv = pair.split(":")
+                    if kv.len == 2 then blocked_ips[kv[0]] = kv[1].to_int end if
+                end for
+            end if
+            
+            // Part 2: attack_history (comma-separated timestamps)
+            if parts.len >= 3 then attack_history = parts[2].split(",") end if
+            
+            print("State loaded: threshold = " + block_threshold + 
+                  ", blocked IPs = " + blocked_ips.len)
+        end if
+    else
+        print("Decrypt returned unexpected value → starting fresh")
+    end if
+else
+    print("No saved state found → starting fresh")
+end if
+
+// Save current state (encrypt after writing plain text)
+save_state = function()
+    ip_str = ""
+    keys = blocked_ips.keys
+    for i in range(0, keys.len - 1)
+        ip = keys[i]
+        ip_str = ip_str + ip + ":" + blocked_ips[ip]
+        if i < keys.len - 1 then ip_str = ip_str + "|" end if
+    end for
+    
+    history_str = attack_history.join(",")
+    
+    state_str = block_threshold + "|" + ip_str + "|" + history_str
+    
+    // Write plain text
+    state_file = local_computer.File(DATA_FILE)
+    if state_file == null then
+        print("Cannot create state file - check permissions!")
+        return
+    end if
+    state_file.set_content(state_str)
+    
+    // Encrypt the file in place
+    enc_result = crypto.encrypt(DATA_FILE, STATE_KEY)
+    if enc_result != 1 then
+        print("Encryption failed: " + enc_result)
+    end if
+end function
+
+// Adaptive learning: adjust sensitivity based on recent attacks
+adjust_threshold = function()
+    now = time()
+    recent = 0
+    new_history = []
+    
+    for ts_str in attack_history
+        ts = ts_str.to_int
+        if now - ts < 300 then  // within last 5 minutes
+            recent = recent + 1
+            new_history.append(ts_str)
+        end if
+    end for
+    
+    attack_history = new_history
+    
+    if recent > 10 then
+        block_threshold = max(3, block_threshold - 1)
+        print("Learning: High attack rate → lowering threshold to " + block_threshold)
+    else if recent < 2 and block_threshold < 10 then
+        block_threshold = block_threshold + 1
+        print("Learning: Low activity → raising threshold to " + block_threshold)
+    end if
+    
+    save_state()
+end function
+
+// Main protection loop
+while true
+    log_content = safe_read_file(LOG_FILE)
+    if log_content == null then
+        print("Warning: Could not read log file - skipping this cycle")
+        sleep(30)
+        continue
+    end if
+    
+   lines = (log_content.split("\n"))[-100:]
+    failed_attempts = {}
+    
+    for line in lines
+        if line.indexOf("Failed password") != null and line.indexOf("from ") != null then
+            parts = line.split("from ")
+            if parts.len > 1 then
+                ip_part = parts[1].split(" ")[0].trim
+                ip = ip_part
+                
+                failed_attempts[ip] = (failed_attempts.get(ip) or 0) + 1
+                
+                if failed_attempts[ip] > block_threshold then
+                    exec("iptables -A INPUT -s " + ip + " -j DROP")
+                    print("BLOCKED IP: " + ip + " (exceeded " + block_threshold + " failed logins)")
+                    
+                    blocked_ips[ip] = (blocked_ips.get(ip) or 0) + 1
+                    attack_history.append(time().to_string)
+                    
+                    adjust_threshold()
+                    
+                    if blocked_ips.contains(ip) and blocked_ips[ip] > 1 then
+                        print("Repeat offender detected (" + blocked_ips[ip] + " times)")
+                    end if
+                end if
+            end if
+        end if
+    end for
+    
+    wait(60)  // Check every 60 seconds
+end while
